@@ -1,0 +1,177 @@
+# Releases one n8n community node package: computes the next version, stages it
+# on npm with a provenance attestation, and tags the release on GitHub.
+#
+# Starting May 1 2026, n8n requires all community nodes to be published via
+# GitHub Actions with npm provenance statements. Provenance is generated
+# automatically when publishing through npm Trusted Publishing (OIDC).
+#
+# ─── RELEASE PROCESS ───────────────────────────────────────────────────────────
+#
+# 1. Actions → Release → Run workflow, then select the version bump (or enter an
+#    explicit version). From another system:
+#
+#      gh workflow run release.yml -f bump=patch
+#
+# 2. The workflow stages the package with `npm stage publish`. A maintainer
+#    reviews and approves it with 2FA on npmjs.com (Staged Packages tab) or with
+#    `npm stage approve <id>`. Only then is the version public.
+# 3. Publish the draft GitHub release "v<version>".
+# 4. Merge the pull request "chore: release <version>" with a merge commit (not
+#    squash or rebase), so that the tag stays reachable from the default branch.
+#
+# The released version is committed to package.json on the branch
+# "release/v<version>". That commit carries the tag and the pull request brings
+# it to the default branch, so package.json, tag, and npm always match. The
+# repository is synchronized from the generator, which keeps this version. The
+# tag is created after the package was staged successfully. If the staged
+# version is rejected on npm, delete the tag, the branch, the pull request, and
+# the draft release.
+#
+# The repository must allow GitHub Actions to create pull requests (Settings →
+# Actions → General). Pull requests created with the default token do not start
+# other workflows, so close and reopen the pull request to run required checks.
+#
+# ─── ONE-TIME SETUP ────────────────────────────────────────────────────────────
+#
+# On npmjs.com for this package: Settings → Trusted Publisher → GitHub Actions,
+# with this repository and the workflow name "release.yml". Do not allow
+# `npm publish`, so that every release needs an approval. Optionally set
+# Publishing access to "Require two-factor authentication and disallow tokens".
+
+name: Release
+
+run-name: Release ${{ inputs.version || inputs.bump }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump based on the latest released version
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: Explicit version such as 1.0.0 (optional, overrides the bump)
+        type: string
+        required: false
+
+permissions:
+  # Required to mint an OIDC token for npm provenance attestation.
+  id-token: write
+  # Required to push the release branch and tag and to create the GitHub release.
+  contents: write
+  # Required to open the release pull request.
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    if: github.ref_name == github.event.repository.default_branch
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          package-manager-cache: false
+
+      - name: Update npm
+        # Staged publishing requires npm 11.15.0 or later.
+        run: npm install -g npm@latest
+
+      - name: Determine version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXPLICIT_VERSION: ${{ inputs.version }}
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          if [ -n "$EXPLICIT_VERSION" ]; then
+            if ! [[ "$EXPLICIT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::The version '$EXPLICIT_VERSION' is not of the form MAJOR.MINOR.PATCH."
+              exit 1
+            fi
+            version="$EXPLICIT_VERSION"
+          else
+            latest_tag="$(git tag --list "v*" | sed "s/^v//" | sort -V | tail -n1)"
+            latest_npm="$(npm view "$name" version 2>/dev/null || true)"
+            latest="$(printf '%s\n' 0.0.0 "$latest_tag" "$latest_npm" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+            IFS=. read -r major minor patch <<< "$latest"
+            case "$BUMP" in
+              major) version="$((major + 1)).0.0" ;;
+              minor) version="$major.$((minor + 1)).0" ;;
+              *) version="$major.$minor.$((patch + 1))" ;;
+            esac
+          fi
+          if [ -n "$(npm view "$name@$version" version 2>/dev/null || true)" ]; then
+            echo "::error::$name@$version is already published on npm."
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/v$version" > /dev/null; then
+            echo "::error::The tag 'v$version' already exists."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $name@$version"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Set version
+        run: npm version "${{ steps.version.outputs.version }}" --no-git-tag-version --workspaces=false --allow-same-version
+
+      - name: Lint and build
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Pack tarball for the GitHub release
+        # Runs before staging so that a failure leaves no staged version behind.
+        run: |
+          mkdir -p "$RUNNER_TEMP/assets"
+          npm pack --pack-destination "$RUNNER_TEMP/assets"
+
+      - name: Stage package on npm
+        # The package becomes public only after a maintainer approves it on npm.
+        # RELEASE_MODE satisfies the n8n-node prepublish guard.
+        env:
+          RELEASE_MODE: 'true'
+        run: npm stage publish
+
+      - name: Commit version, tag, and create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          tag="v$VERSION"
+          branch="release/$tag"
+          previous="$(git tag --list "v*" | sort -V | tail -n1)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add package.json
+          [ -f package-lock.json ] && git add package-lock.json
+          git commit -m "chore: release $VERSION"
+          git tag "$tag"
+          git push origin "$branch" "refs/tags/$tag"
+          gh release create "$tag" --draft --title "$VERSION" --generate-notes --latest=false --verify-tag "$RUNNER_TEMP"/assets/*.tgz ${previous:+--notes-start-tag "$previous"}
+          gh pr create --base "$DEFAULT_BRANCH" --head "$branch" --title "chore: release $VERSION" --body "Sets the version to $VERSION, as released on npm. Merge with a merge commit so that the tag v$VERSION stays reachable from $DEFAULT_BRANCH."
+          {
+            echo "### $VERSION staged"
+            echo "Approve it on npmjs.com (Staged Packages), publish the draft GitHub release, and merge the release pull request with a merge commit."
+          } >> "$GITHUB_STEP_SUMMARY"
