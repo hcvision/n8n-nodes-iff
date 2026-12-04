@@ -1,6 +1,6 @@
 {
 	"name": "@hcvision/n8n-nodes-iff",
-	"version": "0.0.0",
+	"version": "0.1.7",
 	"description": "n8n community nodes for HCV IFF services",
 	"license": "MIT",
 	"keywords": [
